@@ -93,7 +93,7 @@ const tabs = (page) => page.evaluate(() => [...document.querySelectorAll("#nav b
 const viewShown = (page) => page.evaluate(() => [...document.querySelectorAll("main.view")].filter((v) => !v.hidden).map((v) => v.id));
 // the rows gateway mode leaves out of Settings, each shown or not: the
 // alerts go with their Alerts list and heading, hidden as one
-const agentRows = (page) => page.evaluate(() => ["#plainNamesSegs", "#usageAlertSegs", "#balanceAlertSegs", "#resetReminderSegs", "#turnDoneSegs"]
+const agentRows = (page) => page.evaluate(() => ["#plainNamesSegs", "#usageAlertSegs", "#balanceAlertSegs", "#resetReminderSegs", "#turnDoneSegs", "#turnWaitSegs"]
   .map((s) => {
     const r = document.querySelector(s).closest(".row"), list = r.closest("#alertList");
     return !r.hidden && (!list || (!list.hidden && !document.querySelector("#alertHead").hidden));
@@ -154,7 +154,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal((await page.locator("#gatewayModeRow .name").textContent()).trim(), L[lang].mode, where);
       assert.match(await page.locator("#gatewayModeSub").textContent(), new RegExp(L[lang].noAgents), where);
       assert.equal(await page.locator("#gatewayModeSegs .opt.on").evaluate((b) => [...b.parentElement.children].filter((x) => x.matches(".opt")).indexOf(b)), 0, `${where}: Automatic picked`);
-      assert.deepEqual(await agentRows(page), [false, false, false, false, false], `${where}: agents' rows in gateway mode`);
+      assert.deepEqual(await agentRows(page), [false, false, false, false, false, false], `${where}: agents' rows in gateway mode`);
       await noSelectNoBorder(page, where);
 
       // Off: the tabs and the rows are back, Settings stays open
@@ -163,7 +163,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(posts.filter((p) => p[0] === "gateway-mode"), [["gateway-mode", "off"]], where);
       assert.deepEqual(await tabs(page), ["agents", "sessions", "library", "artifacts", "providers", "routing", "groups", "gateway", "usage", "masking", "plugins"], `${where}: off`);
       assert.deepEqual(await viewShown(page), ["view-settings"], `${where}: Settings stays`);
-      assert.deepEqual(await agentRows(page), [true, true, true, true, true], `${where}: rows back`);
+      assert.deepEqual(await agentRows(page), [true, true, true, true, true, true], `${where}: rows back`);
       assert.doesNotMatch(await page.locator("#gatewayModeSub").textContent(), new RegExp(L[lang].noAgents), where);
       await clickStill(page, '#nav button[data-view="agents"]', `${where}: Agents`);
       assert.deepEqual(await viewShown(page), ["view-agents"], `${where}: the Agents page opens`);
@@ -174,7 +174,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.waitForFunction(() => document.querySelector('#nav button[data-view="agents"]').hidden);
       assert.deepEqual(posts.filter((p) => p[0] === "gateway-mode").at(-1), ["gateway-mode", ""], where);
       assert.deepEqual(await tabs(page), KEPT, `${where}: automatic`);
-      assert.deepEqual(await agentRows(page), [false, false, false, false, false], where);
+      assert.deepEqual(await agentRows(page), [false, false, false, false, false, false], where);
       // the Settings page's own saves never send it
       assert.ok(posts.filter((p) => p[0] === "settings").every((p) => !("gatewayMode" in p[1])), where);
       assert.deepEqual(errors, [], where);

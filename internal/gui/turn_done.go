@@ -44,6 +44,34 @@ func turnDoneText(lang, agent string, t gateway.TurnEnd) (title, body string) {
 	return title, body
 }
 
+// turnWaitText is the notification that an agent's turn stopped on its user
+// (#2335), in the language: the agent by its name, what it asks (a question,
+// or a plan to approve) and the folder it works in when it says one.
+func turnWaitText(lang, agent string, w gateway.TurnWait) (title, body string) {
+	dir := gateway.TurnFolder(w.Folder)
+	question, plan := "A question", "A plan to approve"
+	switch lang {
+	case "zh":
+		title, question, plan = agent+" 在等你", "有一个提问", "有一份计划等你确认"
+	case "zh-TW":
+		title, question, plan = agent+" 在等你", "有一個提問", "有一份計畫等你確認"
+	case "ja":
+		title, question, plan = agent+" があなたを待っています", "質問があります", "承認を待つ計画があります"
+	case "de":
+		title, question, plan = agent+" wartet auf dich", "Eine Frage", "Ein Plan zum Freigeben"
+	default:
+		title = agent + " is waiting for you"
+	}
+	body = question
+	if w.Plan {
+		body = plan
+	}
+	if dir != "" {
+		body += " · " + dir
+	}
+	return title, body
+}
+
 // turnTook is a turn's length in minutes and seconds, or hours and minutes.
 func turnTook(lang string, d time.Duration) string {
 	s := int(d.Round(time.Second) / time.Second)

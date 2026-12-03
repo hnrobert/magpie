@@ -93,10 +93,12 @@ func (n *notifier) problem() string {
 }
 
 // turnNotice is the id a turn's end is notified under, an alert's
-// "magpie-alert-"; maskNotice a value masked for the first time, followed
-// by its record's key and "-"
+// "magpie-alert-"; waitNotice a turn stopped on its user's, the same
+// turn's end with "wait" for "turn"; maskNotice a value masked for the
+// first time, followed by its record's key and "-"
 const (
 	turnNotice = "magpie-turn-"
+	waitNotice = "magpie-wait-"
 	maskNotice = "magpie-mask-"
 )
 
@@ -149,7 +151,7 @@ func notice(goos, id, title, body string) notifications.NotificationOptions {
 // dismissed there opened the main window, maximised if it was left so,
 // over the desktop with the focus (#2513).
 func clickView(goos string, r notifications.NotificationResponse) string {
-	if strings.HasPrefix(r.ID, turnNotice) || goos == "linux" && r.ActionIdentifier != linuxClick {
+	if strings.HasPrefix(r.ID, turnNotice) || strings.HasPrefix(r.ID, waitNotice) || goos == "linux" && r.ActionIdentifier != linuxClick {
 		return ""
 	}
 	if rest, ok := strings.CutPrefix(r.ID, maskNotice); ok {
@@ -183,7 +185,7 @@ func (h *host) watchAlerts() {
 	go func() {
 		<-h.ready
 		// set before this run: asked now, so Settings can say if it was refused
-		if s := settings.Load(); s.UsageAlert > 0 || s.BalanceAlert > 0 || s.ResetReminder > 0 || s.TurnDoneAlert > 0 || s.MaskAlert {
+		if s := settings.Load(); alertsOn(&s) {
 			go n.allowed()
 		}
 		// a value masked for the first time (Must2333 on X)
@@ -196,6 +198,12 @@ func (h *host) watchAlerts() {
 		gateway.TurnDone = func(t gateway.TurnEnd) {
 			title, body := turnDoneText(trayLang(settings.Shared().Lang, systemLang), agentName(t.Agent), t)
 			n.sendAs(turnNotice, title, body)
+		}
+		// an agent's turn stopped on its user, a question or a plan to
+		// approve (#2335)
+		gateway.TurnWaiting = func(w gateway.TurnWait) {
+			title, body := turnWaitText(trayLang(settings.Shared().Lang, systemLang), agentName(w.Agent), w)
+			n.sendAs(waitNotice, title, body)
 		}
 		// an account in use signed out, or a Claude sign-in about to end
 		// (steven_4422 on Discord): always on, as the account's Sign in

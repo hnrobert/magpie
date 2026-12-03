@@ -23,6 +23,13 @@ var onAlerts func()
 // Set by the process that has the tray.
 var notifyProblem func() string
 
+// alertsOn says whether one of Settings' alerts is set: the system is asked
+// its leave to notify as one is turned on or is found set at the start, and
+// the Settings page is told why its notifications wouldn't be seen.
+func alertsOn(s *settings.Settings) bool {
+	return s.UsageAlert > 0 || s.BalanceAlert > 0 || s.ResetReminder > 0 || s.TurnDoneAlert > 0 || s.TurnWaitAlert || s.MaskAlert
+}
+
 var (
 	hoursName = lazyre.New(`^(\d+) hours?$`)
 	daysName  = lazyre.New(`^(\d+) days?$`)

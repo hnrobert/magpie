@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 func TestAlertText(t *testing.T) {
@@ -102,6 +103,29 @@ func TestReminderText(t *testing.T) {
 		title, body := alertText(x.lang, x.a, 0, true, now)
 		if title != "Codex · a@b.c" || body != x.body {
 			t.Errorf("%s %s: %q %q, want %q", x.lang, x.a.Kind, title, body, x.body)
+		}
+	}
+}
+
+// Each alert alone is one on: an alert left out of alertsOn would never ask
+// the system's leave to notify, and the Settings page would say nothing of
+// why its notifications aren't seen.
+func TestAlertsOnNamesEveryAlert(t *testing.T) {
+	if alertsOn(&settings.Settings{}) {
+		t.Fatal("no alert set: on")
+	}
+	for name, set := range map[string]func(s *settings.Settings){
+		"usage alert":      func(s *settings.Settings) { s.UsageAlert = 1 },
+		"balance alert":    func(s *settings.Settings) { s.BalanceAlert = 1 },
+		"reset reminder":   func(s *settings.Settings) { s.ResetReminder = 1 },
+		"task done alert":  func(s *settings.Settings) { s.TurnDoneAlert = 1 },
+		"waiting for you":  func(s *settings.Settings) { s.TurnWaitAlert = true },
+		"first mask alert": func(s *settings.Settings) { s.MaskAlert = true },
+	} {
+		s := &settings.Settings{}
+		set(s)
+		if !alertsOn(s) {
+			t.Errorf("the %s alone: not on", name)
 		}
 	}
 }

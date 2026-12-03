@@ -12,7 +12,7 @@ import (
 // desktop with the focus (#2513): Wails reports the dismissal as
 // DefaultActionIdentifier, so there only the click's own id opens Usage.
 func TestDismissedAlertOpensNothing(t *testing.T) {
-	alert, turn, mask := "magpie-alert-1", turnNotice+"1", maskNotice+"1761700000000000001-17617"
+	alert, turn, wait, mask := "magpie-alert-1", turnNotice+"1", waitNotice+"1", maskNotice+"1761700000000000001-17617"
 	for _, c := range []struct {
 		goos, id, action string
 		want             string
@@ -20,6 +20,7 @@ func TestDismissedAlertOpensNothing(t *testing.T) {
 		{"linux", alert, notifications.DefaultActionIdentifier, ""}, // dismissed
 		{"linux", alert, linuxClick, "usage"},                       // clicked
 		{"linux", turn, linuxClick, ""},
+		{"linux", wait, linuxClick, ""},
 		{"linux", mask, notifications.DefaultActionIdentifier, ""},
 		{"linux", mask, linuxClick, "masking&key=1761700000000000001"},
 		{"darwin", alert, notifications.DefaultActionIdentifier, "usage"},
@@ -27,6 +28,7 @@ func TestDismissedAlertOpensNothing(t *testing.T) {
 		{"darwin", maskNotice + "0-1", notifications.DefaultActionIdentifier, "masking"},
 		{"windows", alert, notifications.DefaultActionIdentifier, "usage"},
 		{"windows", turn, notifications.DefaultActionIdentifier, ""},
+		{"windows", wait, notifications.DefaultActionIdentifier, ""},
 		{"windows", mask, notifications.DefaultActionIdentifier, "masking&key=1761700000000000001"},
 	} {
 		r := notifications.NotificationResponse{ID: c.id, ActionIdentifier: c.action}
