@@ -933,6 +933,13 @@ type Settings struct {
 	// notification (itieniu on X): a long task set going while the user
 	// works elsewhere. Only turns the app's own gateway serves; 0 is off.
 	TurnDoneAlert int `json:"turnDoneAlert,omitempty"`
+	// TurnWaitAlert has magpie say with a notification when an agent's turn
+	// stops on the user (#2335): its last reply called the tool the agent
+	// asks with (Claude Code's AskUserQuestion or ExitPlanMode, Codex's
+	// request_user_input) and nothing came after it. The agent and the
+	// folder it works in, once for each ask, whatever the turn's length.
+	// Only what the app's own gateway serves; off until turned on.
+	TurnWaitAlert bool `json:"turnWaitAlert,omitempty"`
 	// MaskAlert has magpie say with a notification when masking swaps a
 	// value it never masked before (Must2333 on X): its kind and how many,
 	// never the value, a burst said once and at most once a minute. Only

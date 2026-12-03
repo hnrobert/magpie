@@ -4097,6 +4097,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	link := s.titlePrompts.observe(r, body, metadata, call.Kind, start)
 	codexSub, _ := r.Context().Value(codexPluginSubagentCtx{}).(string) // a spawned subagent's thread (withCodexPluginSubagent)
 	part := turnPartOf(r, call.Kind, codexSub)
+	if claudeHelper(call.Agent, plain) {
+		part = turnPart{} // a title, a check on the prompt: no turn of the lead's
+	}
 	if part.tools != nil {
 		capture.tools = part.tools
 	}

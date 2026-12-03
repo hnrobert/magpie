@@ -25,6 +25,13 @@ package gateway
 // asked it to run a tool, and for subRetry after one that failed. A reply
 // that called no tool ends the subagent's run, and so does the lead's
 // next request saying it stopped (taskNoticesIn).
+//
+// A turn may stop on the user rather than end (#2335): its last reply
+// calls the tool the agent asks with (askNames: Claude Code's
+// AskUserQuestion and ExitPlanMode, Codex's request_user_input) and
+// nothing comes after it. Such a stop is told apart (TurnWaiting), once
+// for each ask, after turnQuiet: answered, the agent sends its next
+// request at once.
 
 import (
 	"bytes"
@@ -51,6 +58,24 @@ type TurnEnd struct {
 // TurnDone is told of each such turn; set by the app, which notifies.
 // Nil (magpie serve, the CLI) has turns not followed at all.
 var TurnDone func(TurnEnd)
+
+// TurnWait is an agent's turn stopped on its user: its last reply asked a
+// question (Plan false) or put a plan to approve (Plan true), and nothing
+// of the turn came after it for turnQuiet.
+type TurnWait struct {
+	Agent   string // magpie's id for it: claude, codex …
+	Session string // the agent's session id, "" when it sends none
+	Folder  string // the folder it says it works in, "" when it doesn't
+	Plan    bool
+}
+
+// TurnWaiting is told of each turn stopped on its user, once for each
+// ask; set by the app, which notifies. Nil has no turn watched for it.
+var TurnWaiting func(TurnWait)
+
+// turnWaitOn says whether turns are watched for the agent stopping on its
+// user: the app asks for it, and Settings' TurnWaitAlert is on.
+var turnWaitOn = func() bool { return TurnWaiting != nil && settings.Shared().TurnWaitAlert }
 
 // turnQuiet is how long after a reply that called no tool nothing more of
 // its session comes before its turn is done: an agent sends its next
@@ -92,9 +117,11 @@ type turnState struct {
 	// final: the lead's last reply ended its turn (turnFinal). subs: the
 	// session's subagents at work, by id. subTimer: set while the turn's
 	// end waits for one, to look again as the next goes quiet past its time.
-	final    bool
-	subs     map[string]*subState
-	subTimer *time.Timer
+	// waitTimer: set while the turn, stopped on its user, is not said yet.
+	final     bool
+	subs      map[string]*subState
+	subTimer  *time.Timer
+	waitTimer *time.Timer
 }
 
 // subState is a subagent of a turn's session at work: its requests in
@@ -115,7 +142,8 @@ func (s *subState) quiet() time.Duration {
 	return subStale
 }
 
-// stop ends the timers the turn's end waits on: the lead went on.
+// stop ends the timers the turn's end and its stop on the user wait on:
+// the lead went on.
 func (st *turnState) stop() {
 	if st.timer != nil {
 		st.timer.Stop()
@@ -124,6 +152,10 @@ func (st *turnState) stop() {
 	if st.subTimer != nil {
 		st.subTimer.Stop()
 		st.subTimer = nil
+	}
+	if st.waitTimer != nil {
+		st.waitTimer.Stop()
+		st.waitTimer = nil
 	}
 }
 
@@ -152,7 +184,7 @@ func (ts *turns) begin(r *Route, now time.Time) {
 	if !r.turn && r.turnSub == "" {
 		return
 	}
-	if turnAfter() <= 0 {
+	if turnAfter() <= 0 && !turnWaitOn() { // neither end nor stop is asked for
 		return
 	}
 	ts.mu.Lock()
@@ -235,10 +267,42 @@ func (ts *turns) end(r *Route, final bool, now time.Time) {
 	}
 	st.going = max(st.going-1, 0)
 	st.last, st.final = now, final
-	if st.going > 0 || !final {
+	if st.going > 0 {
+		return
+	}
+	if ask := turnAsked(r); ask != "" {
+		ts.wait(k, st, ask == "plan")
+		return
+	}
+	if !final {
 		return
 	}
 	ts.settle(k, st, now)
+}
+
+// wait has the turn, whose lead's last reply asked its user, said stopped
+// on the user after turnQuiet, unless the lead goes on before: answered,
+// or the ask refused for it at once, the agent sends its next request at
+// once. Said once for the ask.
+func (ts *turns) wait(k string, st *turnState, plan bool) {
+	if st.waitTimer != nil {
+		st.waitTimer.Stop()
+	}
+	var t *time.Timer
+	t = time.AfterFunc(turnQuiet, func() {
+		ts.mu.Lock()
+		cur := ts.m[k]
+		if cur == nil || cur.waitTimer != t {
+			ts.mu.Unlock()
+			return // stopped: the lead went on
+		}
+		cur.waitTimer = nil
+		ts.mu.Unlock()
+		if say := TurnWaiting; say != nil {
+			say(TurnWait{Agent: cur.agent, Session: cur.session, Folder: cur.folder, Plan: plan})
+		}
+	})
+	st.waitTimer = t
 }
 
 // endSub is a request of the lead's turn k's subagent id ending. Its reply
@@ -336,6 +400,19 @@ func (ts *turns) leadOf(r *Route) string {
 	return r.Agent + "\x00" + r.turnLead
 }
 
+// claudeHelper says whether body, a Claude Code request on its
+// conversation's session, is a helper's: a title, a check on the prompt,
+// which name no kind and reuse the session. Claude Code's own turns offer
+// their tools, each a JSON object ("tools":[{), and a helper's offers
+// none (2.1.263 sends "tools":[] beside the first turn's request, a
+// title's is small). Such a request is no turn's: it would end a turn
+// whose lead is running a tool, or still a notice that the lead stopped on
+// its user. Only a JSON value's start is looked at: a string that says it,
+// escaped, never matches.
+func claudeHelper(agent string, body []byte) bool {
+	return agent == "claude" && !bodyHas(body, `"tools":[{`)
+}
+
 // toolScan sees whether a reply going to the agent asks it to run a tool,
 // in any of the wire formats: an Anthropic tool_use block or stop_reason,
 // a Chat finish_reason of tool_calls (function_call before it), a
@@ -356,6 +433,36 @@ type toolScan struct {
 	cut   bool            // the reply said it ended unfinished
 	ended bool            // the reply's last event, or a stop reason, went by
 	ctx   context.Context // the agent's request: done when it went away
+	ask   int             // 1 + the place in askNames of the tool a call is named with, 0 for none
+}
+
+// askName is a tool an agent's reply calls to stop on its user: a question
+// or a plan to approve (asks), found by the name it goes by in a reply,
+// only as a JSON value ("name":"AskUserQuestion"): a string that mentions
+// one, escaped, never matches.
+type askName struct {
+	name  string
+	asks  string // "question" or "plan"
+	found []byte
+}
+
+// askNames are the ask tools the gateway knows, by the names the agents'
+// own requests give them: Claude Code 2.1.296's (testdata/workdir) names
+// ExitPlanMode, a run of 2.1.316 AskUserQuestion (claude_ended_test.go),
+// and Codex 0.162.0's request_user_input (testdata/workdir), whose
+// request_user_input_async returns at once and stops nobody.
+var askNames = []askName{
+	{name: "AskUserQuestion", asks: "question", found: []byte(`"name":"AskUserQuestion"`)},
+	{name: "ExitPlanMode", asks: "plan", found: []byte(`"name":"ExitPlanMode"`)},
+	{name: "request_user_input", asks: "question", found: []byte(`"name":"request_user_input"`)},
+}
+
+// askTools are the askNames each agent asks with, by magpie's id for it: a
+// tool of another agent's named the same is its own tool, and an agent
+// not here asks with nothing the gateway knows.
+var askTools = map[string]map[string]bool{
+	"claude": {"AskUserQuestion": true, "ExitPlanMode": true},
+	"codex":  {"request_user_input": true},
 }
 
 var toolValues = [][]byte{
@@ -398,7 +505,12 @@ func (s *toolScan) add(p []byte) {
 		return
 	}
 	b := append(s.tail, p...)
-	s.saw = s.saw || toolIn(b) || marked(b, clientTool)
+	if !s.saw {
+		s.saw = toolIn(b) || marked(b, clientTool)
+	}
+	if s.saw && s.ask == 0 && !s.cut {
+		s.ask = askIn(b)
+	}
 	if !s.cut {
 		for _, m := range cutMarks {
 			if marked(b, m) {
@@ -491,6 +603,40 @@ func turnFinal(r *Route) bool {
 // subRetry, or never (subState.quiet).
 func turnFailed(r *Route) bool {
 	return r.Status >= 400 || r.Error != "" || r.tools.unfinished()
+}
+
+// askIn is 1 + the place in askNames of the tool a call in b is named
+// with, 0 for none.
+func askIn(b []byte) int {
+	for i, a := range askNames {
+		if bodyIndexBytes(b, a.found) >= 0 {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// asked is 1 + the place in askNames of the ask tool the reply called, 0
+// for none or for a nil scan.
+func (s *toolScan) asked() int {
+	if s == nil || !s.saw {
+		return 0
+	}
+	return s.ask
+}
+
+// turnAsked says what r's reply asked its user, "question" or "plan", ""
+// for nothing: an ask tool its own agent asks with (askTools), in a reply
+// that went whole, and only while stops on the user are watched for.
+func turnAsked(r *Route) string {
+	if !turnWaitOn() || turnFailed(r) {
+		return ""
+	}
+	i := r.tools.asked()
+	if i == 0 || !askTools[r.Agent][askNames[i-1].name] {
+		return ""
+	}
+	return askNames[i-1].asks
 }
 
 // taskNoticesIn is the subagents body, the lead's request, says have
