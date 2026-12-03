@@ -69,13 +69,20 @@ type Route struct {
 	imageProvider string
 	// turn: a request of an agent's turn, for the notification that it is
 	// done (turns); dirOf, the folder its body says, read once as a turn
-	// starts; tools, whether its reply called a tool; offFeed, it left
-	// the trace unfinished (drop, trim) and the route-events feed was
-	// told it went, so it hears no more of it
-	turn    bool
-	offFeed bool
-	dirOf   func() string
-	tools   *toolScan
+	// starts; tools, whether its reply called a tool; turnSub, the subagent
+	// whose request it is, and turnLead its lead's session where its own
+	// isn't that (turnPart): a subagent's request is kept under its lead's
+	// turn; noticesOf, the subagents its body says have stopped
+	// (taskNoticesIn), read once as the lead's request starts beside some;
+	// offFeed, it left the trace unfinished (drop, trim) and the
+	// route-events feed was told it went, so it hears no more of it
+	turn      bool
+	turnSub   string
+	turnLead  string
+	offFeed   bool
+	dirOf     func() string
+	noticesOf func() []string
+	tools     *toolScan
 	// window: the context window of the model the try under way went to,
 	// known as it goes out, so a request still answering shows how full
 	// its window is (livePrompt) and not only once it is done

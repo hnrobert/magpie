@@ -10,10 +10,21 @@ package gateway
 // once the tool has run, and the last reply asks for none. So a session's
 // turn is done when a reply that called no tool has ended, nothing of the
 // session is going, and nothing more came for turnQuiet after it. A
-// request magpie makes itself (System One, titles answered here), one an
-// agent makes on the side (Kind: titles, compaction …) and a Claude Code
-// subagent's (its x-claude-code-agent-id) aren't the turn's: a subagent's
-// last reply is not its parent's.
+// request magpie makes itself (System One, titles answered here) and one
+// an agent makes on the side (Kind: titles, compaction …) aren't the
+// turn's.
+//
+// Nor is a subagent's request a turn of its own: a subagent's last reply
+// is not its lead's, and one the lead set going outlives the lead's last
+// reply (Claude Code's Agent tool returns at once, and wakes the lead
+// again as each subagent finishes). A subagent's requests are kept under
+// the turn of the lead they are of, as its agent names them apart
+// (turnPart), and the lead's turn is done once its own last reply called
+// no tool, nothing of it is going, and no subagent of its session is at
+// work: one is with a request in flight, for subStale after a reply that
+// asked it to run a tool, and for subRetry after one that failed. A reply
+// that called no tool ends the subagent's run, and so does the lead's
+// next request saying it stopped (taskNoticesIn).
 
 import (
 	"bytes"
@@ -26,6 +37,7 @@ import (
 
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // TurnEnd is a turn that ran at least as long as Settings' TurnDoneAlert.
@@ -59,11 +71,60 @@ var turnAfter = func() time.Duration {
 // tool, an agent closed mid-turn)
 const turnStale = 30 * time.Minute
 
+// subStale is how long after a subagent's last reply, one that asked it to
+// run a tool, it is still at work: a tool may run for minutes. A subagent
+// stopped in a tool's run (it was closed, its task stopped) is told from
+// one at work only by the lead's next request naming it (taskNoticesIn),
+// and without that holds its lead's end no longer than this.
+var subStale = 5 * time.Minute
+
+// subRetry is how long after a subagent's reply failed it is still at
+// work: an agent asks again within seconds of a failure, or not at all.
+var subRetry = 30 * time.Second
+
 type turnState struct {
 	start, last time.Time
 	going       int
 	folder      string
+	agent       string
+	session     string
 	timer       *time.Timer
+	// final: the lead's last reply ended its turn (turnFinal). subs: the
+	// session's subagents at work, by id. subTimer: set while the turn's
+	// end waits for one, to look again as the next goes quiet past its time.
+	final    bool
+	subs     map[string]*subState
+	subTimer *time.Timer
+}
+
+// subState is a subagent of a turn's session at work: its requests in
+// flight, when its last one ended, and whether that reply ended its own
+// turn (final) or failed (turnFailed).
+type subState struct {
+	going  int
+	last   time.Time
+	final  bool
+	failed bool
+}
+
+// quiet is how long after its last reply the subagent is still at work.
+func (s *subState) quiet() time.Duration {
+	if s.failed {
+		return subRetry
+	}
+	return subStale
+}
+
+// stop ends the timers the turn's end waits on: the lead went on.
+func (st *turnState) stop() {
+	if st.timer != nil {
+		st.timer.Stop()
+		st.timer = nil
+	}
+	if st.subTimer != nil {
+		st.subTimer.Stop()
+		st.subTimer = nil
+	}
 }
 
 // turns follows each conversation's turns. An agent that sends no session
@@ -84,11 +145,11 @@ func sessionTurnKey(r *Route) string {
 	return r.Agent + "\x00" + session
 }
 
-// begin is a request of a turn starting.
+// begin is a request starting, of the turn or of one of its subagents.
 func (ts *turns) begin(r *Route, now time.Time) {
 	dir := r.dirOf
 	r.dirOf = nil // the body it holds isn't kept with the route
-	if !r.turn {
+	if !r.turn && r.turnSub == "" {
 		return
 	}
 	if turnAfter() <= 0 {
@@ -101,47 +162,152 @@ func (ts *turns) begin(r *Route, now time.Time) {
 	}
 	for k, st := range ts.m {
 		if st.going == 0 && now.Sub(st.last) > turnStale {
-			if st.timer != nil {
-				st.timer.Stop()
-			}
+			st.stop()
 			delete(ts.m, k)
 		}
+	}
+	if r.turnSub != "" {
+		ts.beginSub(ts.leadOf(r), r.turnSub, now)
+		return
 	}
 	k := sessionTurnKey(r)
 	st := ts.m[k]
 	if st == nil {
-		st = &turnState{start: now, last: now}
+		st = &turnState{start: now, last: now, agent: r.Agent, session: r.Session}
 		if dir != nil {
 			st.folder = dir()
 		}
 		ts.m[k] = st
 	}
-	if st.timer != nil {
-		st.timer.Stop() // the agent went on: not done yet
-		st.timer = nil
+	st.stop() // the agent went on: not done yet
+	// the lead's request says which subagents stopped (Claude Code wakes it
+	// with their task notifications): they are no longer at work
+	if len(st.subs) > 0 && r.noticesOf != nil {
+		for _, id := range r.noticesOf() {
+			delete(st.subs, id)
+		}
 	}
+	st.final = false
 	st.going++
 }
 
-// end is a request of a turn ending; final when its reply went whole to
-// the agent, finished, and called no tool (turnFinal).
+// beginSub is a request of the lead's turn k's subagent id starting. A
+// turn not followed (never begun, its end already said) takes none: a
+// subagent at work with no turn above it is told of by nothing.
+func (ts *turns) beginSub(k, id string, now time.Time) {
+	st := ts.m[k]
+	if st == nil {
+		return
+	}
+	if st.subs == nil {
+		st.subs = map[string]*subState{}
+	}
+	sub := st.subs[id]
+	if sub == nil {
+		sub = &subState{}
+		st.subs[id] = sub
+	}
+	sub.going++
+	sub.final, sub.failed = false, false
+	st.last = now
+	if st.timer != nil {
+		st.timer.Stop() // the session went on: not done yet
+		st.timer = nil
+	}
+}
+
+// end is a request ending; final when its reply went whole to the agent,
+// finished, and called no tool (turnFinal).
 func (ts *turns) end(r *Route, final bool, now time.Time) {
-	if !r.turn {
+	if !r.turn && r.turnSub == "" {
 		return
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	st := ts.m[sessionTurnKey(r)]
+	if r.turnSub != "" {
+		ts.endSub(ts.leadOf(r), r.turnSub, final, turnFailed(r), now)
+		return
+	}
+	k := sessionTurnKey(r)
+	st := ts.m[k]
 	if st == nil {
 		return // begun while turns weren't followed
 	}
 	st.going = max(st.going-1, 0)
-	st.last = now
+	st.last, st.final = now, final
 	if st.going > 0 || !final {
 		return
 	}
-	// read here, not in the timer: what is in force as the reply ends
-	k, agent, session, after, done := sessionTurnKey(r), r.Agent, r.Session, turnAfter(), TurnDone
+	ts.settle(k, st, now)
+}
+
+// endSub is a request of the lead's turn k's subagent id ending. Its reply
+// ends its own run, never its lead's turn: with the lead's last reply in,
+// the turn's end waits for the last subagent still at work.
+func (ts *turns) endSub(k, id string, final, failed bool, now time.Time) {
+	st := ts.m[k]
+	if st == nil {
+		return
+	}
+	sub := st.subs[id]
+	if sub == nil {
+		return // begun while its lead's turn wasn't followed
+	}
+	sub.going = max(sub.going-1, 0)
+	sub.last, sub.final, sub.failed = now, final, failed
+	st.last = now
+	if sub.going == 0 && final {
+		delete(st.subs, id)
+	}
+	if st.going == 0 && st.final {
+		ts.settle(k, st, now)
+	}
+}
+
+// settle looks at a turn whose lead's last reply ended it and nothing of
+// the lead is going. A subagent with a request in flight is at work, and
+// one between two requests is for as long as its last reply allows it
+// (subState.quiet); any other is let go of. While one is at work the
+// turn's end waits, and is looked at again as the next goes quiet. With
+// none at work the turn is done after turnQuiet.
+func (ts *turns) settle(k string, st *turnState, now time.Time) {
+	var next time.Time
+	for id, sub := range st.subs {
+		if sub.going > 0 {
+			continue
+		}
+		if sub.final || now.Sub(sub.last) >= sub.quiet() {
+			delete(st.subs, id)
+			continue
+		}
+		if at := sub.last.Add(sub.quiet()); next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
+	if st.subTimer != nil {
+		st.subTimer.Stop()
+		st.subTimer = nil
+	}
+	if len(st.subs) > 0 {
+		if !next.IsZero() {
+			var t *time.Timer
+			t = time.AfterFunc(next.Sub(now), func() {
+				ts.mu.Lock()
+				cur := ts.m[k]
+				if cur != nil && cur.subTimer == t {
+					cur.subTimer = nil
+					if cur.going == 0 && cur.final {
+						ts.settle(k, cur, time.Now())
+					}
+				}
+				ts.mu.Unlock()
+			})
+			st.subTimer = t
+		}
+		return
+	}
+	// read here, not in the timer: what is in force as the turn's end waits
+	after, done := turnAfter(), TurnDone
 	var t *time.Timer
 	t = time.AfterFunc(turnQuiet, func() {
 		ts.mu.Lock()
@@ -153,10 +319,21 @@ func (ts *turns) end(r *Route, final bool, now time.Time) {
 		delete(ts.m, k)
 		ts.mu.Unlock()
 		if took := cur.last.Sub(cur.start); after > 0 && took >= after && done != nil {
-			done(TurnEnd{Agent: agent, Session: session, Folder: cur.folder, Took: took})
+			done(TurnEnd{Agent: cur.agent, Session: cur.session, Folder: cur.folder, Took: took})
 		}
 	})
 	st.timer = t
+}
+
+// leadOf is the key of the lead's turn a subagent's request is of: its
+// session's, or when its session has no turn, the one its agent names as
+// the lead's (turnLead), an OpenCode subagent's session being its own.
+func (ts *turns) leadOf(r *Route) string {
+	k := sessionTurnKey(r)
+	if st := ts.m[k]; st != nil || r.turnLead == "" {
+		return k
+	}
+	return r.Agent + "\x00" + r.turnLead
 }
 
 // toolScan sees whether a reply going to the agent asks it to run a tool,
@@ -308,6 +485,65 @@ func turnFinal(r *Route) bool {
 	return r.Status < 400 && r.Error == "" && !r.tools.called() && !r.tools.unfinished()
 }
 
+// turnFailed says whether r's reply failed: its request was answered with
+// an error, or its reply was cut, failed under a 200, or the agent went
+// away before its end. A subagent's failed reply is asked again within
+// subRetry, or never (subState.quiet).
+func turnFailed(r *Route) bool {
+	return r.Status >= 400 || r.Error != "" || r.tools.unfinished()
+}
+
+// taskNoticesIn is the subagents body, the lead's request, says have
+// stopped, as Claude Code tells its lead of one: the lead's next turn
+// opens with a <task-notification> block holding the subagent's <task-id>
+// (the x-claude-code-agent-id of its requests) and a <status> that ends
+// its task. A conversation's blocks stay in its later requests, so one is
+// read as many times as it was sent: letting a subagent go twice is once.
+func taskNoticesIn(body []byte) []string {
+	var ids []string
+	const opening, closing = "<task-notification>", "</task-notification>"
+	for rest := body; ; {
+		at := bodyIndex(rest, opening)
+		if at < 0 {
+			return ids
+		}
+		rest = rest[at+len(opening):]
+		end := bodyIndex(rest, closing)
+		if end < 0 {
+			return ids
+		}
+		if id := tagIn(rest[:end], "task-id"); id != "" && taskEnded(tagIn(rest[:end], "status")) {
+			ids = append(ids, id)
+		}
+		rest = rest[end:]
+	}
+}
+
+// tagIn is what block holds between <tag> and </tag>, "" for nothing.
+func tagIn(block []byte, tag string) string {
+	from, to := "<"+tag+">", "</"+tag+">"
+	i := bodyIndex(block, from)
+	if i < 0 {
+		return ""
+	}
+	rest := block[i+len(from):]
+	j := bodyIndex(rest, to)
+	if j < 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(rest[:j]))
+}
+
+// taskEnded says whether a task notification's status ends its task, in
+// Claude Code's words for it.
+func taskEnded(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "failed", "cancelled", "canceled":
+		return true
+	}
+	return false
+}
+
 // TurnFolder is the last part of a folder, for a notification.
 func TurnFolder(dir string) string {
 	dir = strings.TrimRight(strings.ReplaceAll(dir, `\`, "/"), "/")
@@ -317,14 +553,47 @@ func TurnFolder(dir string) string {
 	return filepath.Base(filepath.FromSlash(dir))
 }
 
-// agentTurnOf says whether a request is of its agent's turn, with the scan its
-// reply goes through when it is: not one the agent makes on the side
-// (kind) or a Claude Code subagent's.
-func agentTurnOf(r *http.Request, kind string) (bool, *toolScan) {
-	if sub, _ := subagentOf(r.Header); kind != "" || sub != "" {
-		return false, nil
+// turnPart is how a request bears on the notification that its agent's
+// turn is done. own: a request of the turn. sub: the subagent whose
+// request it is, as its agent names it, never a turn of its own; lead: the
+// lead's session where the agent gives the subagent one of its own.
+// tools is the scan its reply goes through. A request an agent makes on
+// the side (kind) is none of these.
+type turnPart struct {
+	own       bool
+	sub, lead string
+	tools     *toolScan
+}
+
+// turnPartOf says how a request bears on its agent's turn. A Claude Code
+// subagent's is named by x-claude-code-agent-id, on its lead's session. A
+// Codex spawned one by its kind (x-openai-subagent: collab_spawn and the
+// like) on a thread of its own under the root's session: codexSub is that
+// thread as codexPluginSubagent reads it, "" for any other request. An
+// OpenCode one by x-opencode-parent-session-id, on a session of its own
+// in OpenCode 1 and on its lead's in OpenCode 2; its request stays a
+// request of a turn (own) as it was before subagents were told apart
+// there, for Keep awake (toolRuns). Any other kind is no turn's.
+func turnPartOf(r *http.Request, kind, codexSub string) turnPart {
+	var part turnPart
+	switch sub, _ := subagentOf(r.Header); {
+	case sub != "":
+		part.sub = sub
+	case usage.PurposeOf(kind) == "kind:collab_spawn":
+		if part.sub = codexSub; part.sub == "" {
+			return turnPart{}
+		}
+		part.lead = r.Header.Get("x-codex-parent-thread-id")
+	case kind != "":
+		return turnPart{}
+	default:
+		if parent, child, ok := openCodePluginSubagent(r.Header); ok {
+			part.sub, part.lead = child, parent
+		}
+		part.own = true
 	}
-	return true, &toolScan{ctx: r.Context()}
+	part.tools = &toolScan{ctx: r.Context()}
+	return part
 }
 
 // dirOf reads the folder body says its agent works in, when asked.
